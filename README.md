@@ -92,7 +92,9 @@ ambient effect (Rynkbench's RGB Studio tab does this). A host uploads it over
 Rynk (`PutLightingProgramChunk`, `CommitLightingProgram`) without a flash;
 the central keeps it in RMK user-data slots 128 onwards and sends it to the
 peripheral over the split link, so both halves render it on the shared
-animation clock. Select Custom like any other effect. The feature costs about
+animation clock. Select Custom like any other effect, or upload and select in one step with
+`moergo-control lighting program FILE` (`lighting program` alone shows what is
+loaded, `--clear` unloads it). The feature costs about
 23 KB of flash per half and 4 KB of RAM. Code: `crates/moergo-rmk/src/custom_effects.rs`, the
 interpreter in `rmk-palettefx`'s `program` module.
 
