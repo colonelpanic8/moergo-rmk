@@ -9,14 +9,15 @@ use embassy_futures::select::{select, Either};
 use rynk::rmk_types::action::KeyAction;
 use rynk::rmk_types::protocol::rynk::{
     AbortLightingOverlayReplaceRequest, BeginLightingOverlayReplaceRequest,
-    ClearLightingOverlayRequest, CommitLightingOverlayReplaceRequest, LayerMetadata,
-    LightingBackgroundMode, LightingEffect, LightingEffectFlags, LightingExtensionNameKind,
-    LightingFeatureFlags, LightingFrameRequest, LightingLayerPolicy, LightingLedId,
-    LightingMutableState, LightingNodeId, LightingOverlayCell, LightingRgb8, LightingSceneCell,
-    LightingState, PutLightingOverlayChunkRequest, RynkError, SetLightingExtensionParamRequest,
+    ClearLightingOverlayRequest, CommitLightingOverlayReplaceRequest, CommitLightingProgramRequest,
+    LayerMetadata, LightingBackgroundMode, LightingEffect, LightingEffectFlags,
+    LightingExtensionNameKind, LightingFeatureFlags, LightingFrameRequest, LightingLayerPolicy,
+    LightingLedId, LightingMutableState, LightingNodeId, LightingOverlayCell, LightingRgb8,
+    LightingSceneCell, LightingState, PutLightingOverlayChunkRequest,
+    PutLightingProgramChunkRequest, RynkError, SetLightingExtensionParamRequest,
     SetLightingLayerPolicyRequest, SetLightingOverlayRequest, SetLightingSceneCellRequest,
     SetLightingStateRequest, StorageResetMode, UnsetLightingOverlayRequest,
-    UnsetLightingSceneCellRequest,
+    UnsetLightingSceneCellRequest, LIGHTING_PROGRAM_CHUNK,
 };
 use rynk::{Client, RynkDevice, RynkHostError};
 use rynk_ble::BleDevice;
@@ -567,6 +568,8 @@ async fn operate_lighting(client: &Client, command: &LightingCommand) -> Result<
                 value: Some(_),
             }
             | LightingCommand::ScenePolicy { policy: Some(_) }
+            | LightingCommand::Program { file: Some(_), .. }
+            | LightingCommand::Program { clear: true, .. }
     ) {
         require_maintenance_mode(client).await?;
     }
@@ -969,6 +972,73 @@ async fn operate_lighting(client: &Client, command: &LightingCommand) -> Result<
                 ids.len(),
                 state.revision,
             );
+        }
+        LightingCommand::Program { file, clear } => {
+            let bytes = match (file, clear) {
+                (Some(path), _) => {
+                    std::fs::read(path).with_context(|| format!("reading {}", path.display()))?
+                }
+                (None, true) => Vec::new(),
+                (None, false) => {
+                    let status = client.get_lighting_program_status().await?;
+                    println!(
+                        "effect program: {} of {} bytes, crc32 {:08x}",
+                        status.len, status.capacity, status.crc
+                    );
+                    return Ok(());
+                }
+            };
+            let capacity = client.get_lighting_program_status().await?.capacity;
+            if bytes.len() > capacity as usize {
+                bail!(
+                    "the program is {} bytes; the keyboard takes {capacity}",
+                    bytes.len()
+                );
+            }
+            for (index, page) in bytes.chunks(LIGHTING_PROGRAM_CHUNK).enumerate() {
+                client
+                    .put_lighting_program_chunk(PutLightingProgramChunkRequest {
+                        offset: (index * LIGHTING_PROGRAM_CHUNK) as u16,
+                        bytes: heapless::Vec::from_slice(page)
+                            .map_err(|_| anyhow!("program page too long"))?,
+                    })
+                    .await?;
+            }
+            let status = client
+                .commit_lighting_program(CommitLightingProgramRequest {
+                    len: bytes.len() as u16,
+                    crc: crc32(&bytes),
+                })
+                .await
+                .context("the keyboard refused the program")?;
+            println!(
+                "loaded {} byte effect program, crc32 {:08x}",
+                status.len, status.crc
+            );
+            if !bytes.is_empty() {
+                let names =
+                    crate::config::read_extension_names(client, LightingExtensionNameKind::Effects)
+                        .await?;
+                let custom = names
+                    .iter()
+                    .position(|name| name == "Custom")
+                    .context("the keyboard has no Custom effect to run the program")?;
+                let extension = client.get_lighting_extension().await?;
+                if extension.state.effect as usize != custom {
+                    client
+                        .set_lighting_extension_state(
+                            rynk::rmk_types::protocol::rynk::SetLightingExtensionStateRequest {
+                                expected_revision: client.get_lighting_state().await?.revision,
+                                state: rynk::rmk_types::protocol::rynk::LightingExtensionState {
+                                    effect: custom as u8,
+                                    ..extension.state
+                                },
+                            },
+                        )
+                        .await?;
+                }
+                println!("selected the Custom effect");
+            }
         }
         LightingCommand::Params {
             effect,
@@ -1575,4 +1645,21 @@ async fn select_ble(requested: Option<&str>) -> Result<BleDevice> {
                 .contains(&needle)
         },
     )
+}
+
+/// CRC-32 (IEEE, as zlib computes it), which the keyboard checks an uploaded
+/// effect program against.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }

@@ -111,6 +111,16 @@ pub enum LightingCommand {
         /// New value, within the parameter's advertised range.
         value: Option<u8>,
     },
+    /// Show the loaded effect program, or upload one (compiled by Rynkbench's
+    /// RGB Studio tab from an RGB Studio effect) and select the Custom effect
+    /// that runs it.
+    Program {
+        /// Program file to upload; omit to show what is loaded.
+        file: Option<PathBuf>,
+        /// Unload the program instead.
+        #[arg(long, conflicts_with = "file")]
+        clear: bool,
+    },
     /// Read or set how active layer scenes are composed.
     ScenePolicy {
         #[arg(value_enum)]

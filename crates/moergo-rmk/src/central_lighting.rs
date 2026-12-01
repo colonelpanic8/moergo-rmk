@@ -145,6 +145,10 @@ fn record_secondary_message(message: crate::split_lighting::Message) {
         crate::split_lighting::Message::DebugPanicLoc { len, text } => {
             record_peripheral_panic_loc(len, text)
         }
+        #[cfg(feature = "custom-effects")]
+        crate::split_lighting::Message::ProgramRequest { crc, offset } => {
+            crate::custom_effects::serve(crc, offset)
+        }
         _ => {}
     }
 }
@@ -372,7 +376,7 @@ pub fn rynk_adapter() -> StandardRynkLightingAdapter<
 }
 
 pub const fn rynk_controller() -> RynkLightingController<'static> {
-    RynkLightingController::new(
+    let controller = RynkLightingController::new(
         &RYNK_MAILBOX,
         RynkLightingDescriptor {
             topology_revision: crate::LIGHTING_TOPOLOGY_REVISION,
@@ -388,7 +392,10 @@ pub const fn rynk_controller() -> RynkLightingController<'static> {
     .with_extension_effects()
     .with_extension_layering()
     .with_remote_frames(&REMOTE_FRAMES)
-    .with_replication_status(&REPLICATION_STATUS)
+    .with_replication_status(&REPLICATION_STATUS);
+    #[cfg(feature = "custom-effects")]
+    let controller = controller.with_program_store(&crate::custom_effects::STORE);
+    controller
 }
 
 pub struct RemoteFrameBridge {

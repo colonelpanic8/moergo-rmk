@@ -34,6 +34,9 @@ the Glove80 builds at `info`: the Go60 central carries the Glove80's feature
 set plus both trackpads in the same 0xB6000 partition, and the `info` and
 `debug` call sites cost more flash than it has spare. Both divergences are
 budget, not capability — undo either one and `go60_lh` stops linking.
+The `custom-effects` feature (uploaded effect programs, about 23 KB) is on by
+default for the Glove80 and opt-in for the Go60 for the same reason: with it,
+`go60_lh` links with about 2.5 KB to spare.
 
 The current port supports BLE split and the two Cirque Pinnacle trackpads
 (RMK's `cirque_pinnacle` driver, carried through the assembly; wiring in
