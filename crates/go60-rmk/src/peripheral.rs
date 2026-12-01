@@ -15,6 +15,11 @@ pub const BOARD_SRGB_COLOR: bool = true;
 pub const BOARD_KEEP_LED_POWER_WHILE_AWAKE: bool = true;
 pub const BOARD_KEEP_LED_POWER_WHILE_SUSPENDED: bool = true;
 
+#[cfg(feature = "custom-effects")]
+#[allow(dead_code)]
+#[path = "../../moergo-rmk/src/custom_effects.rs"]
+mod custom_effects;
+
 #[allow(dead_code)]
 #[path = "../../moergo-rmk/src/lighting.rs"]
 mod lighting;

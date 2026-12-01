@@ -257,11 +257,41 @@ fn existing_split_messages_round_trip() {
                 Rgb8::new(10, 11, 12),
             ],
         },
+        Message::ProgramOffer {
+            len: 1024,
+            crc: 0xCBF4_3926,
+        },
+        Message::ProgramRequest {
+            crc: 0xCBF4_3926,
+            offset: 1020,
+        },
+        Message::ProgramChunk {
+            crc: 0xCBF4_3926,
+            offset: 1020,
+            len: 4,
+            bytes: [1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17],
+        },
     ];
 
     for message in messages {
         assert_eq!(Message::decode(message.encode()), Ok(message));
     }
+}
+
+#[test]
+fn a_program_chunk_claiming_more_bytes_than_it_carries_is_refused() {
+    let mut data = Message::ProgramChunk {
+        crc: 1,
+        offset: 0,
+        len: 17,
+        bytes: [0; split_lighting::PROGRAM_CHUNK_BYTES],
+    }
+    .encode();
+    let mut bytes = [0u8; SPLIT_APP_MSG_MAX];
+    bytes[..data.payload().len()].copy_from_slice(data.payload());
+    bytes[8] = 18;
+    data = SplitAppData::new(&bytes[..data.payload().len()]).unwrap();
+    assert_eq!(Message::decode(data), Err(DecodeError::Value));
 }
 
 #[test]

@@ -78,6 +78,11 @@ const TAG_TRANSPORT_STATUS: u8 = 21;
 /// app mode. Additive like the other side-band tags.
 const TAG_DEBUG_TRACE: u8 = 22;
 const TAG_DEBUG_PANIC_LOC: u8 = 23;
+/// Effect-program sync (crate::custom_effects): the central offers what it
+/// has loaded, the peripheral pulls chunks it lacks. Additive side-band tags.
+const TAG_PROGRAM_OFFER: u8 = 24;
+const TAG_PROGRAM_REQUEST: u8 = 25;
+const TAG_PROGRAM_CHUNK: u8 = 26;
 
 const BEGIN_LEN: usize = 26;
 const WAKE_LAYERS_LEN: usize = 15;
@@ -105,6 +110,12 @@ const DEBUG_TRACE_LEN: usize = 26;
 const DEBUG_PANIC_LOC_LEN: usize = 26;
 const FRAME_CHUNK_CELLS: usize = 4;
 const FRAME_CHUNK_LEN: usize = 25;
+const PROGRAM_OFFER_LEN: usize = 8;
+const PROGRAM_REQUEST_LEN: usize = 8;
+/// Program bytes one chunk carries: what is left after its 9-byte header.
+pub const PROGRAM_CHUNK_BYTES: usize = 17;
+const PROGRAM_CHUNK_LEN: usize = 9 + PROGRAM_CHUNK_BYTES;
+const _: () = assert!(PROGRAM_CHUNK_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(CELL_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(EXTENSION_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(EXTENSION_OVERLAY_LEN <= SPLIT_APP_MSG_MAX);
@@ -266,6 +277,23 @@ pub enum Message {
     FrameChunkRequest {
         request_id: u8,
         offset: u16,
+    },
+    /// Central to peripheral: the loaded effect program's length and CRC-32.
+    ProgramOffer {
+        len: u16,
+        crc: u32,
+    },
+    /// Peripheral to central: send program `crc` from `offset`.
+    ProgramRequest {
+        crc: u32,
+        offset: u16,
+    },
+    /// Central to peripheral: `len` bytes of program `crc` from `offset`.
+    ProgramChunk {
+        crc: u32,
+        offset: u16,
+        len: u8,
+        bytes: [u8; PROGRAM_CHUNK_BYTES],
     },
     FrameChunk {
         request_id: u8,
@@ -869,6 +897,31 @@ impl Message {
                 put_u16(&mut out, 3, offset);
                 FRAME_CHUNK_REQUEST_LEN
             }
+            Message::ProgramOffer { len, crc } => {
+                out[1] = TAG_PROGRAM_OFFER;
+                put_u16(&mut out, 2, len);
+                put_u32(&mut out, 4, crc);
+                PROGRAM_OFFER_LEN
+            }
+            Message::ProgramRequest { crc, offset } => {
+                out[1] = TAG_PROGRAM_REQUEST;
+                put_u32(&mut out, 2, crc);
+                put_u16(&mut out, 6, offset);
+                PROGRAM_REQUEST_LEN
+            }
+            Message::ProgramChunk {
+                crc,
+                offset,
+                len,
+                bytes,
+            } => {
+                out[1] = TAG_PROGRAM_CHUNK;
+                put_u32(&mut out, 2, crc);
+                put_u16(&mut out, 6, offset);
+                out[8] = len;
+                out[9..PROGRAM_CHUNK_LEN].copy_from_slice(&bytes);
+                PROGRAM_CHUNK_LEN
+            }
             Message::FrameChunk {
                 request_id,
                 revision,
@@ -1307,6 +1360,30 @@ impl Message {
                     powered: bytes[22] & 1 != 0,
                     wake_active: bytes[22] & 2 != 0,
                     effective_output_enabled: bytes[22] & 4 != 0,
+                })
+            }
+            TAG_PROGRAM_OFFER if bytes.len() == PROGRAM_OFFER_LEN => Ok(Message::ProgramOffer {
+                len: get_u16(bytes, 2),
+                crc: get_u32(bytes, 4),
+            }),
+            TAG_PROGRAM_REQUEST if bytes.len() == PROGRAM_REQUEST_LEN => {
+                Ok(Message::ProgramRequest {
+                    crc: get_u32(bytes, 2),
+                    offset: get_u16(bytes, 6),
+                })
+            }
+            TAG_PROGRAM_CHUNK if bytes.len() == PROGRAM_CHUNK_LEN => {
+                let len = bytes[8];
+                if len as usize > PROGRAM_CHUNK_BYTES {
+                    return Err(DecodeError::Value);
+                }
+                let mut chunk = [0u8; PROGRAM_CHUNK_BYTES];
+                chunk.copy_from_slice(&bytes[9..PROGRAM_CHUNK_LEN]);
+                Ok(Message::ProgramChunk {
+                    crc: get_u32(bytes, 2),
+                    offset: get_u16(bytes, 6),
+                    len,
+                    bytes: chunk,
                 })
             }
             TAG_FRAME_CHUNK_REQUEST if bytes.len() == FRAME_CHUNK_REQUEST_LEN => {
@@ -2138,6 +2215,9 @@ impl SnapshotStage {
             | Message::StatusReport { .. }
             | Message::FrameChunkRequest { .. }
             | Message::FrameChunk { .. }
+            | Message::ProgramOffer { .. }
+            | Message::ProgramRequest { .. }
+            | Message::ProgramChunk { .. }
             | Message::TransportStatus { .. }
             | Message::DebugTrace { .. }
             | Message::DebugPanicLoc { .. }

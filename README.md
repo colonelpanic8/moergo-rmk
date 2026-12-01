@@ -82,6 +82,20 @@ interval. Set the timeout to zero to use only the slow interval. These are
 firmware settings: changing them requires a rebuild and flash, and does not
 change the connected keyboard's report rate.
 
+## Custom effect programs
+
+The `custom-effects` Cargo feature (on by default for the Glove80, opt-in for
+the Go60, whose left half keeps only about 2.5 KB of flash with it)
+It adds PaletteFX's Custom effect, which runs an effect program: bytecode a
+host compiles from an [RGB Studio](https://moosylog.github.io/rgb_studio/)
+ambient effect (Rynkbench's RGB Studio tab does this). A host uploads it over
+Rynk (`PutLightingProgramChunk`, `CommitLightingProgram`) without a flash;
+the central keeps it in RMK user-data slots 128 onwards and sends it to the
+peripheral over the split link, so both halves render it on the shared
+animation clock. Select Custom like any other effect. The feature costs about
+23 KB of flash per half and 4 KB of RAM. Code: `crates/moergo-rmk/src/custom_effects.rs`, the
+interpreter in `rmk-palettefx`'s `program` module.
+
 ## Board parity
 
 Shared behavior belongs in `crates/moergo-rmk`. A board crate should contain

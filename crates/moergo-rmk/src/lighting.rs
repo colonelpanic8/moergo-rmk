@@ -589,6 +589,10 @@ pub fn engine(preferences: Preferences) -> Engine {
         &HIT_QUEUE,
         config,
     );
+    #[cfg(feature = "custom-effects")]
+    {
+        palettefx = palettefx.with_program_slot(&crate::custom_effects::PROGRAM_SLOT);
+    }
     lighting_preferences::restore_params(
         &mut palettefx,
         config.initial_effect,
@@ -1143,6 +1147,21 @@ impl PeripheralReplication {
             crate::split_lighting::Message::FrameChunkRequest { request_id, offset } => {
                 let _ = DIAGNOSTIC_REQUESTS
                     .try_send(DiagnosticRequest::FrameChunk { request_id, offset });
+                return;
+            }
+            #[cfg(feature = "custom-effects")]
+            crate::split_lighting::Message::ProgramOffer { len, crc } => {
+                crate::custom_effects::offered(len, crc);
+                return;
+            }
+            #[cfg(feature = "custom-effects")]
+            crate::split_lighting::Message::ProgramChunk {
+                crc,
+                offset,
+                len,
+                bytes,
+            } => {
+                crate::custom_effects::received(crc, offset, len, &bytes);
                 return;
             }
             _ => {}
