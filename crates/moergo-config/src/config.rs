@@ -5905,7 +5905,7 @@ primary_button = 2
 
         let a = Action::Key(KeyCode::Hid(HidKeyCode::A));
         let mut live = live_with_a_profile();
-        live.layers[0][2] = KeyAction::Single(Action::Unicode(0x00e9));
+        live.layers[0][2] = KeyAction::Single(Action::Unicode(0x00e9.into()));
         live.layers[0][3] = KeyAction::Single(a);
         live.layers[1][20] = KeyAction::Single(Action::OneShotKey(HidKeyCode::A));
         // Each of these formats as a valid token for a different action:
@@ -5914,7 +5914,7 @@ primary_button = 2
         live.layers[1][22] = KeyAction::TapHold(a, Action::LayerOn(2), 5);
         live.behaviors.combos = Some(vec![ComboDefinition::Actions(Combo {
             actions: [action("KC_A"), action("KC_B")].into_iter().collect(),
-            output: KeyAction::Single(Action::Unicode(0x00e9)),
+            output: KeyAction::Single(Action::Unicode(0x00e9.into())),
             layers: ALL_COMBO_LAYERS,
         })]);
 

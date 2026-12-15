@@ -1810,7 +1810,7 @@ mod tests {
         std::fs::write(&file, existing).unwrap();
         let mut live = parse(&file).unwrap().snapshot().unwrap();
 
-        live.layers[0][1] = KeyAction::Single(Action::Unicode(0x00e9));
+        live.layers[0][1] = KeyAction::Single(Action::Unicode(0x00e9.into()));
         let refused = write_pulled(&live, &file, None, None).map_err(|error| format!("{error:#}"));
         let kept = std::fs::read_to_string(&file).unwrap();
 
