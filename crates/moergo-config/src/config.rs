@@ -2361,7 +2361,11 @@ impl RuntimeConfig {
             rows: snapshot.rows,
             cols: snapshot.cols,
             bluetooth_name: snapshot.bluetooth_name.clone(),
-            bluetooth_names: BTreeMap::new(),
+            // An offline snapshot has no serial to select a name from this table.
+            bluetooth_names: labels
+                .filter(|_| snapshot.bluetooth_name.is_none())
+                .map(|config| config.bluetooth_names.clone())
+                .unwrap_or_default(),
             default_layer: snapshot.default_layer,
             layers,
             morses: used_slots(
@@ -5508,6 +5512,24 @@ color = "#0000ff"
         }
         config.bluetooth_names = BTreeMap::from([("bcbd6d0123456789".into(), "WhiteIG80".into())]);
         assert!(config.snapshot().is_ok());
+    }
+
+    #[test]
+    fn offline_edits_keep_per_keyboard_names_until_a_name_is_supplied() {
+        let mut source = minimal_runtime_config(None);
+        source.bluetooth_names = BTreeMap::from([
+            ("bcbd6d".into(), "WhiteIG80".into()),
+            ("7fb875".into(), "BlackIG80".into()),
+        ]);
+        let mut snapshot = source.snapshot().unwrap();
+        let saved = RuntimeConfig::from_snapshot(&snapshot, Some(&source)).unwrap();
+        let reopened = RuntimeConfig::from_toml(&saved.to_toml().unwrap()).unwrap();
+        assert_eq!(reopened.bluetooth_names, source.bluetooth_names);
+
+        snapshot.bluetooth_name = Some("Travel".into());
+        let single = RuntimeConfig::from_snapshot(&snapshot, Some(&source)).unwrap();
+        assert_eq!(single.bluetooth_name.as_deref(), Some("Travel"));
+        assert!(single.bluetooth_names.is_empty());
     }
 
     #[test]
