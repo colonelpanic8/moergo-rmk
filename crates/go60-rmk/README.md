@@ -6,6 +6,11 @@ BLE host communication, Rynk control, 30-pixel-per-half RGB chains, and the two 
 (relative mode with tap-to-click; the peripheral half's pad reaches the
 central over the split link).
 
+Both trackpads follow the mouse speed keys. Hold `MouseAccel0`,
+`MouseAccel1` or `MouseAccel2` for ¼×, ½× or 2× the active layer's cursor speed.
+The fastest held key wins. Release all speed keys to return to the layer's
+speed. Scrolling stays unchanged.
+
 The hardware facts come from MoErgo's official `moergo-sc/zmk` Go60 board
 definitions. Each half monitors the active-high cable-detect signal and
 automatically prefers UART/TRRS while it is present, falling back to BLE when
