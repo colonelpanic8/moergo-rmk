@@ -1297,6 +1297,8 @@ name = "split-lighting-tests"
 version = "0.0.0"
 dependencies = [
  "critical-section",
+ "embassy-sync",
+ "embassy-time",
  "rmk",
  "rmk-palettefx",
 ]

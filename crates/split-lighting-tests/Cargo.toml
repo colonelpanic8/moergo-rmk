@@ -8,9 +8,11 @@ publish = false
 
 [dependencies]
 rmk = { path = "../../dependencies/rmk/rmk", default-features = false, features = ["lighting", "rynk", "split", "std", "storage"] }
-rmk-palettefx = { path = "../../dependencies/rmk-palettefx", features = ["rmk-lighting"] }
+rmk-palettefx = { path = "../../dependencies/rmk-palettefx", features = ["rmk-lighting", "program"] }
 
 [dev-dependencies]
+embassy-sync = { version = "0.8", features = ["std"] }
+embassy-time = "0.5"
 critical-section = { version = "1.2", features = ["std"] }
 
 # Keep the Embassy patch in sync with rmk/Cargo.toml; patches only apply in the root workspace.

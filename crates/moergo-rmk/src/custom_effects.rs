@@ -144,6 +144,7 @@ pub fn offered(len: u16, crc: u32) {
             return None;
         }
         if len == 0 {
+            buffer.incoming = None;
             load(&[]);
             buffer.loaded = (0, 0);
             return None;
@@ -154,7 +155,7 @@ pub fn offered(len: u16, crc: u32) {
         // An offer while a pull of the same program is under way resumes it
         // where it got to, which also recovers a lost chunk.
         let next = match buffer.incoming {
-            Some((_, pulling, next)) if pulling == crc => next,
+            Some((total, pulling, next)) if (total, pulling) == (len, crc) => next,
             _ => 0,
         };
         buffer.incoming = Some((len, crc, next));
@@ -176,6 +177,7 @@ pub fn received(crc: u32, offset: u16, len: u8, bytes: &[u8; PROGRAM_CHUNK_BYTES
         if pulling != crc
             || offset != next
             || offset as usize + len as usize > total as usize
+            || len as usize > PROGRAM_CHUNK_BYTES
             || len == 0
         {
             return None;
@@ -223,14 +225,20 @@ async fn restore() {
         }
         chunk.copy_from_slice(&stored[..chunk.len()]);
     }
-    if crc32(&bytes[..len]) != crc || !load(&bytes[..len]) {
-        return;
+    install_restored(&bytes[..len], crc);
+}
+
+pub(crate) fn install_restored(bytes: &[u8], crc: u32) {
+    // The host may already have staged or committed an upload during the flash reads.
+    // Keep staging separate and let any commit (including clear) win.
+    if !CHANGED.signaled() && crc32(bytes) == crc && load(bytes) {
+        BUFFER.lock(|buffer| buffer.borrow_mut().loaded = (bytes.len() as u16, crc));
     }
-    BUFFER.lock(|buffer| {
-        let mut buffer = buffer.borrow_mut();
-        buffer.bytes[..len].copy_from_slice(&bytes[..len]);
-        buffer.loaded = (len as u16, crc);
-    });
+}
+
+pub fn offer() {
+    let (len, crc) = BUFFER.lock(|buffer| buffer.borrow().loaded);
+    let _ = rmk::split_app::SPLIT_APP_TX.try_send(Message::ProgramOffer { len, crc }.encode());
 }
 
 async fn persist() {
@@ -265,6 +273,9 @@ impl rmk::core_traits::Runnable for ProgramSync {
         const SETTLE: Duration = Duration::from_secs(2);
         let mut unsaved = false;
         loop {
+            if rmk::split_app::SPLIT_APP_LINK.try_get() == Some(true) {
+                offer();
+            }
             let wait = if unsaved { SETTLE } else { OFFER_EVERY };
             match embassy_time::with_timeout(wait, CHANGED.wait()).await {
                 Ok(()) => unsaved = true,
@@ -273,11 +284,6 @@ impl rmk::core_traits::Runnable for ProgramSync {
                     unsaved = false;
                 }
                 Err(_) => {}
-            }
-            if rmk::split_app::SPLIT_APP_LINK.try_get() == Some(true) {
-                let (len, crc) = BUFFER.lock(|buffer| buffer.borrow().loaded);
-                let _ = rmk::split_app::SPLIT_APP_TX
-                    .try_send(Message::ProgramOffer { len, crc }.encode());
             }
         }
     }

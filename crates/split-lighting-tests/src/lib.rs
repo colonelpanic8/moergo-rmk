@@ -40,6 +40,8 @@ mod split_lighting;
 #[path = "../../moergo-rmk/src/lighting_output.rs"]
 mod lighting_output;
 
+mod program_tests;
+
 use lighting::BatteryPair;
 use lighting_output::ColorProfile;
 

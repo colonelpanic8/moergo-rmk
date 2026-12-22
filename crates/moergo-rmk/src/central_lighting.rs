@@ -787,6 +787,10 @@ impl Runnable for CentralReplication {
             {
                 Either4::First(up) => {
                     link_up = up;
+                    #[cfg(feature = "custom-effects")]
+                    if up {
+                        crate::custom_effects::offer();
+                    }
                     failed_attempts = 0;
                     awaiting_ack = None;
                     sender.cancel(&REPLICA_SLOT);
