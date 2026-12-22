@@ -753,3 +753,39 @@ fn a_new_generation_mid_stream_replaces_the_stale_stage() {
     assert_eq!(generation, 4);
     assert_eq!(tables(&staged), tables(&snapshot));
 }
+
+#[test]
+fn studio_breathe_crosses_the_queue_boundary_without_losing_phase() {
+    let mut snapshot = right_half_lit();
+    snapshot.runtime_conditional_scenes.clear();
+    snapshot.scenes.clear();
+    for i in 0..160u16 {
+        let key = i % 40;
+        snapshot
+            .scenes
+            .set(SceneTableCell {
+                layer: (i / 40) as u8,
+                slot: LedSlot(40 + key),
+                effect: BuiltinEffect::Breathe {
+                    color: Rgb8::new(250, key as u8, 100),
+                    period_ms: 2000,
+                    phase_ms: u32::from(key) * 42,
+                    step_ms: 16,
+                },
+            })
+            .unwrap();
+        if matches!(i, 104 | 105 | 159) {
+            let (staged, waves) =
+                deliver_in_waves(&snapshot, rmk::split_app::SPLIT_APP_TX.capacity());
+            assert_eq!(waves, if i == 104 { 1 } else { 2 });
+            assert_eq!(staged.unwrap().scenes, snapshot.scenes);
+        }
+    }
+}
+
+#[test]
+fn the_ack_wait_outlasts_a_full_queue_on_a_slow_ble_link() {
+    let queue = rmk::split_app::SPLIT_APP_TX.capacity();
+    // One packet every other 7.5 ms connection event.
+    assert!(split_lighting::ack_wait_ms(queue) > queue as u64 * 15);
+}

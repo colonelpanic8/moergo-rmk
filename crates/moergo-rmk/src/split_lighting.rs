@@ -1783,6 +1783,19 @@ fn walk_snapshot(
     })
 }
 
+/// How long to wait for the acknowledgement of a transfer whose last packet
+/// has `queued` packets in the split queue, itself included.
+///
+/// BLE carries as little as one packet per 7.5 ms connection event, and the
+/// peripheral may skip every other event. A fixed wait shorter than the queue
+/// takes to drain rejects the acknowledgements of snapshots that did arrive,
+/// and resends them until replication falls back to its idle cadence.
+pub const fn ack_wait_ms(queued: usize) -> u64 {
+    const ROUND_TRIP_MS: u64 = 500;
+    const PACKET_MS: u64 = 15;
+    ROUND_TRIP_MS + PACKET_MS * queued as u64
+}
+
 /// How many packets one snapshot transaction takes, or `None` when the
 /// peripheral could not stage it at all.
 pub fn snapshot_packets(

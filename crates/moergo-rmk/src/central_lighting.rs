@@ -536,8 +536,12 @@ struct PendingAck {
     digests: Option<rmk::host::ReplicaDigests>,
 }
 
-/// How long a transfer waits for the peripheral's acknowledgement.
-const ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// When to give up on the acknowledgement of a transfer just queued. The
+/// clock allows for the packets still ahead of it in the split queue.
+fn ack_deadline() -> Instant {
+    let wait_ms = crate::split_lighting::ack_wait_ms(rmk::split_app::SPLIT_APP_TX.len());
+    Instant::now() + Duration::from_millis(wait_ms)
+}
 /// Consecutive unacked snapshots before retries slow to the idle cadence. A
 /// transport that cannot deliver the snapshot must not be allowed to spend
 /// the whole link retrying: the retry traffic starves control messages and
@@ -657,7 +661,7 @@ impl CentralReplication {
             generation: wave.generation,
             revision: wave.revision,
             kind: TransferKind::FullSnapshot,
-            deadline: Instant::now() + ACK_TIMEOUT,
+            deadline: ack_deadline(),
             digests: Some(digests),
         })
     }
@@ -693,7 +697,7 @@ impl CentralReplication {
             generation,
             revision: snapshot.revision,
             kind: TransferKind::ContextUpdate,
-            deadline: Instant::now() + ACK_TIMEOUT,
+            deadline: ack_deadline(),
             digests: None,
         })
     }
@@ -749,11 +753,15 @@ impl Runnable for CentralReplication {
                     // A change during the waves is caught by the snapshot's
                     // digests, so the flag can be cleared before each one.
                     full_dirty = false;
+                    // The context packet may have gone in an earlier wave, so
+                    // a change since then stays pending until the ack.
+                    if streaming.is_none() {
+                        context_dirty = false;
+                    }
                     match self.send_snapshot(streaming.take()).await {
                         SnapshotStep::Queued(pending) => {
                             expected_digests = pending.digests;
                             awaiting_ack = Some(pending);
-                            context_dirty = false;
                             health = ReplicationHealth::Resynchronizing;
                         }
                         SnapshotStep::Wave(wave) => {
