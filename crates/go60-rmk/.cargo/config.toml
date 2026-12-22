@@ -7,10 +7,7 @@ target = "thumbv7em-none-eabihf"
 target-dir = "target"
 
 [env]
-# The Go60 central is the flash-constrained half of the two boards: it carries
-# the Glove80's whole feature set plus two trackpads in the same 0xB6000
-# application partition. At `info` the defmt call sites cost about 7.8KB, which
-# is more slack than the image has. Raising this back to `warn` still links but
-# leaves under 2KB; `info` does not link at all. Glove80 keeps `info`.
-DEFMT_LOG = "error"
+# Keep error logs for the board, split and storage. Global dependency
+# logging overflows the central's application partition with Custom enabled.
+DEFMT_LOG = "off,rmk::split=error,rmk::storage=error,go60_lh=error,go60_rh=error"
 KEYBOARD_TOML_PATH = { value = "keyboard.toml", relative = true }

@@ -29,14 +29,12 @@ The Go60 hardware configuration is transcribed from MoErgo's official
 output ceiling. Its central omits the host-facing split-peripheral GATT battery
 service because that service overflows the application partition; split battery
 state remains available to firmware, while Glove80 exposes both halves to BLE
-hosts. For the same reason its central builds at `DEFMT_LOG = "error"` while
-the Glove80 builds at `info`: the Go60 central carries the Glove80's feature
-set plus both trackpads in the same 0xB6000 partition, and the `info` and
-`debug` call sites cost more flash than it has spare. Both divergences are
-budget, not capability — undo either one and `go60_lh` stops linking.
-The `custom-effects` feature (uploaded effect programs, about 23 KB) is on by
-default for the Glove80 and opt-in for the Go60 for the same reason: with it,
-`go60_lh` links with about 2.5 KB to spare.
+hosts. Both boards enable the PaletteFX
+`custom-effects` feature by default. With the trackpads and Custom in the
+same 0xB6000 partition, global error logging overflows the Go60 central.
+Keep Go60 defmt errors scoped to the board, split and storage modules
+(`crates/go60-rmk/.cargo/config.toml`). Glove80 retains info logging.
+Both boards retain crash reports over Rynk.
 
 The current port supports BLE split and the two Cirque Pinnacle trackpads
 (RMK's `cirque_pinnacle` driver, carried through the assembly; wiring in
