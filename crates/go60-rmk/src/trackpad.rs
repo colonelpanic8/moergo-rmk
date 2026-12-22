@@ -9,9 +9,8 @@
 //! peripheral's events reach the central over the split link.
 //!
 //! The two pads are told apart by their RMK pointing-device id, and each
-//! gets its own [`PointingProcessor`] so they can behave differently. What
-//! they actually do is not decided here: RMK holds the configuration, a
-//! host writes it over Rynk, and storage carries it across reboots.
+//! gets its own [`PointingProcessor`]. Both pads follow held MouseAccel
+//! keys on top of their per-layer cursor speeds configured over Rynk.
 
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::spim::{self, Spim};
@@ -32,6 +31,7 @@ pub fn processor<'a>(keymap: &'a KeyMap<'a>, device_id: u8) -> PointingProcessor
         keymap,
         PointingProcessorConfig {
             device_id,
+            follow_mouse_accel: true,
             ..Default::default()
         },
     )

@@ -2361,7 +2361,11 @@ impl RuntimeConfig {
             rows: snapshot.rows,
             cols: snapshot.cols,
             bluetooth_name: snapshot.bluetooth_name.clone(),
-            bluetooth_names: BTreeMap::new(),
+            // An offline snapshot has no serial to select a name from this table.
+            bluetooth_names: labels
+                .filter(|_| snapshot.bluetooth_name.is_none())
+                .map(|config| config.bluetooth_names.clone())
+                .unwrap_or_default(),
             default_layer: snapshot.default_layer,
             layers,
             morses: used_slots(
@@ -5511,6 +5515,24 @@ color = "#0000ff"
     }
 
     #[test]
+    fn offline_edits_keep_per_keyboard_names_until_a_name_is_supplied() {
+        let mut source = minimal_runtime_config(None);
+        source.bluetooth_names = BTreeMap::from([
+            ("bcbd6d".into(), "WhiteIG80".into()),
+            ("7fb875".into(), "BlackIG80".into()),
+        ]);
+        let mut snapshot = source.snapshot().unwrap();
+        let saved = RuntimeConfig::from_snapshot(&snapshot, Some(&source)).unwrap();
+        let reopened = RuntimeConfig::from_toml(&saved.to_toml().unwrap()).unwrap();
+        assert_eq!(reopened.bluetooth_names, source.bluetooth_names);
+
+        snapshot.bluetooth_name = Some("Travel".into());
+        let single = RuntimeConfig::from_snapshot(&snapshot, Some(&source)).unwrap();
+        assert_eq!(single.bluetooth_name.as_deref(), Some("Travel"));
+        assert!(single.bluetooth_names.is_empty());
+    }
+
+    #[test]
     fn bluetooth_names_pull_keeps_other_keyboards_and_updates_only_the_selected_one() {
         let mut previous = minimal_runtime_config(None);
         previous.bluetooth_names = BTreeMap::from([
@@ -5905,7 +5927,7 @@ primary_button = 2
 
         let a = Action::Key(KeyCode::Hid(HidKeyCode::A));
         let mut live = live_with_a_profile();
-        live.layers[0][2] = KeyAction::Single(Action::Unicode(0x00e9));
+        live.layers[0][2] = KeyAction::Single(Action::Unicode(0x00e9.into()));
         live.layers[0][3] = KeyAction::Single(a);
         live.layers[1][20] = KeyAction::Single(Action::OneShotKey(HidKeyCode::A));
         // Each of these formats as a valid token for a different action:
@@ -5914,7 +5936,7 @@ primary_button = 2
         live.layers[1][22] = KeyAction::TapHold(a, Action::LayerOn(2), 5);
         live.behaviors.combos = Some(vec![ComboDefinition::Actions(Combo {
             actions: [action("KC_A"), action("KC_B")].into_iter().collect(),
-            output: KeyAction::Single(Action::Unicode(0x00e9)),
+            output: KeyAction::Single(Action::Unicode(0x00e9.into())),
             layers: ALL_COMBO_LAYERS,
         })]);
 
