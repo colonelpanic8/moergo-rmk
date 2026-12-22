@@ -36,6 +36,7 @@ use crate::lighting::{
     BOOTLOADER_TAG, COMMAND_CAPACITY, CORE_MAILBOX, Engine, HalfOutput, LightingHardware,
     OVERLAY_CAPACITY, REPLICA_SLOT, RULE_CAPACITY, SCENE_CAPACITY,
 };
+use crate::split_lighting::{SnapshotSender, WaveResult};
 
 static RYNK_MAILBOX: RynkLightingMailbox = RynkLightingMailbox::new();
 static REMOTE_FRAMES: RemoteFramePort = RemoteFramePort::new();
@@ -144,6 +145,10 @@ fn record_secondary_message(message: crate::split_lighting::Message) {
         } => record_peripheral_trace(stage, boots, rr, cause),
         crate::split_lighting::Message::DebugPanicLoc { len, text } => {
             record_peripheral_panic_loc(len, text)
+        }
+        #[cfg(feature = "custom-effects")]
+        crate::split_lighting::Message::ProgramRequest { crc, offset } => {
+            crate::custom_effects::serve(crc, offset)
         }
         _ => {}
     }
@@ -372,7 +377,7 @@ pub fn rynk_adapter() -> StandardRynkLightingAdapter<
 }
 
 pub const fn rynk_controller() -> RynkLightingController<'static> {
-    RynkLightingController::new(
+    let controller = RynkLightingController::new(
         &RYNK_MAILBOX,
         RynkLightingDescriptor {
             topology_revision: crate::LIGHTING_TOPOLOGY_REVISION,
@@ -388,7 +393,10 @@ pub const fn rynk_controller() -> RynkLightingController<'static> {
     .with_extension_effects()
     .with_extension_layering()
     .with_remote_frames(&REMOTE_FRAMES)
-    .with_replication_status(&REPLICATION_STATUS)
+    .with_replication_status(&REPLICATION_STATUS);
+    #[cfg(feature = "custom-effects")]
+    let controller = controller.with_program_store(&crate::custom_effects::STORE);
+    controller
 }
 
 pub struct RemoteFrameBridge {
@@ -533,11 +541,15 @@ struct PendingAck {
     /// the task woke for something else meant a stream of layer changes could
     /// postpone retransmission indefinitely.
     deadline: Instant,
-    digests: Option<rmk::host::ReplicaDigests>,
 }
 
-/// How long a transfer waits for the peripheral's acknowledgement.
-const ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// When to give up on the acknowledgement of a transfer just queued. The
+/// clock allows for the packets still ahead of it in the split queue.
+fn ack_deadline() -> Instant {
+    let wait_ms = crate::split_lighting::ack_wait_ms(rmk::split_app::SPLIT_APP_TX.len());
+    Instant::now() + Duration::from_millis(wait_ms)
+}
+
 /// Consecutive unacked snapshots before retries slow to the idle cadence. A
 /// transport that cannot deliver the snapshot must not be allowed to spend
 /// the whole link retrying: the retry traffic starves control messages and
@@ -546,8 +558,20 @@ const RESYNC_FAST_ATTEMPTS: u32 = 5;
 /// Retry cadence once the fast attempts are spent.
 const RESYNC_IDLE_BACKOFF: Duration = Duration::from_secs(20);
 /// How long the central waits before re-offering a transfer the split queue
-/// had no room for.
+/// had no room for, and between the waves of one snapshot.
 const SEND_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Keep queueing delay short for program chunks, key hits and diagnostics.
+/// A wave can still cover several BLE connection events between retries.
+const MAX_SNAPSHOT_QUEUED: usize = 16;
+
+/// What one turn of context replication did.
+enum ContextStep {
+    Queued(PendingAck),
+    /// The peripheral lacks this revision: it needs a whole snapshot.
+    NeedsSnapshot,
+    Refused,
+}
 pub const fn replication() -> CentralReplication {
     CentralReplication { generation: 0 }
 }
@@ -564,78 +588,63 @@ impl CentralReplication {
         Some(())
     }
 
-    async fn try_send_snapshot(&mut self) -> Option<PendingAck> {
-        Self::prepare_replica().await?;
-        self.queue_prepared_snapshot()
-    }
-
-    // Keep the large snapshot out of the replication future and its return values.
-    #[inline(never)]
-    fn queue_prepared_snapshot(&mut self) -> Option<PendingAck> {
-        let snapshot = REPLICA_SLOT.take().ok()?;
-        let digests = crate::split_lighting::replica_digests(&snapshot);
-        self.generation = self.generation.wrapping_add(1);
-        if crate::split_lighting::try_queue_snapshot(
-            self.generation,
-            &snapshot,
-            crate::lighting::battery_statuses(),
-        ) {
-            Some(PendingAck {
-                generation: self.generation,
-                revision: snapshot.revision,
-                kind: TransferKind::FullSnapshot,
-                deadline: Instant::now() + ACK_TIMEOUT,
-                digests: Some(digests),
-            })
-        } else {
-            None
+    async fn send_snapshot(&mut self, sender: &mut SnapshotSender) -> WaveResult {
+        let queue = &rmk::split_app::SPLIT_APP_TX;
+        let room = MAX_SNAPSHOT_QUEUED.saturating_sub(queue.len());
+        if room == 0 {
+            return if sender.in_progress() {
+                WaveResult::Pending
+            } else {
+                WaveResult::Refused
+            };
         }
+        if !sender.in_progress() {
+            if Self::prepare_replica().await.is_none() {
+                return WaveResult::Refused;
+            }
+            self.generation = self.generation.wrapping_add(1);
+        }
+        sender.enqueue(
+            &REPLICA_SLOT,
+            self.generation,
+            crate::lighting::battery_statuses(),
+            room,
+            |message| queue.try_send(message.encode()).is_ok(),
+        )
     }
 
-    async fn try_send_context_update(
-        &mut self,
-        last_acked_revision: Option<u32>,
-    ) -> Option<PendingAck> {
-        Self::prepare_replica().await?;
+    async fn try_send_context_update(&mut self, last_acked_revision: Option<u32>) -> ContextStep {
+        if Self::prepare_replica().await.is_none() {
+            return ContextStep::Refused;
+        }
         self.queue_prepared_context_update(last_acked_revision)
     }
 
     #[inline(never)]
-    fn queue_prepared_context_update(
-        &mut self,
-        last_acked_revision: Option<u32>,
-    ) -> Option<PendingAck> {
-        let snapshot = REPLICA_SLOT.take().ok()?;
-        self.generation = self.generation.wrapping_add(1);
-        let kind = if Some(snapshot.revision) == last_acked_revision {
-            let message = crate::split_lighting::Message::ContextUpdate {
-                generation: self.generation,
-                revision: snapshot.revision,
-                context: snapshot.context.into(),
-                batteries: crate::lighting::battery_statuses(),
-            }
-            .encode();
-            if rmk::split_app::SPLIT_APP_TX.try_send(message).is_err() {
-                return None;
-            }
-            TransferKind::ContextUpdate
-        } else {
-            if !crate::split_lighting::try_queue_snapshot(
-                self.generation,
-                &snapshot,
-                crate::lighting::battery_statuses(),
-            ) {
-                return None;
-            }
-            TransferKind::FullSnapshot
+    fn queue_prepared_context_update(&mut self, last_acked_revision: Option<u32>) -> ContextStep {
+        let Ok(snapshot) = REPLICA_SLOT.take() else {
+            return ContextStep::Refused;
         };
-        Some(PendingAck {
-            generation: self.generation,
+        if Some(snapshot.revision) != last_acked_revision {
+            return ContextStep::NeedsSnapshot;
+        }
+        let generation = self.generation.wrapping_add(1);
+        let message = crate::split_lighting::Message::ContextUpdate {
+            generation,
             revision: snapshot.revision,
-            kind,
-            deadline: Instant::now() + ACK_TIMEOUT,
-            digests: (kind == TransferKind::FullSnapshot)
-                .then(|| crate::split_lighting::replica_digests(&snapshot)),
+            context: snapshot.context.into(),
+            batteries: crate::lighting::battery_statuses(),
+        }
+        .encode();
+        if rmk::split_app::SPLIT_APP_TX.try_send(message).is_err() {
+            return ContextStep::Refused;
+        }
+        self.generation = generation;
+        ContextStep::Queued(PendingAck {
+            generation,
+            revision: snapshot.revision,
+            kind: TransferKind::ContextUpdate,
+            deadline: ack_deadline(),
         })
     }
 }
@@ -672,6 +681,9 @@ impl Runnable for CentralReplication {
         // dead queue forever, which is exactly how the peripheral's replicated
         // context froze for good.
         let mut retry_at: Option<Instant> = None;
+        // A snapshot part-way through being queued: its remaining waves go
+        // before anything else is replicated.
+        let mut sender = SnapshotSender::default();
 
         loop {
             if retry_at.is_some_and(|at| at <= Instant::now()) {
@@ -679,26 +691,48 @@ impl Runnable for CentralReplication {
             }
             if link_up
                 && awaiting_ack.is_none()
-                && (full_dirty || context_dirty)
+                && (full_dirty || context_dirty || sender.in_progress())
                 && retry_at.is_none()
                 && health != ReplicationHealth::Halted
             {
-                let pending = if full_dirty {
-                    self.try_send_snapshot().await
-                } else {
-                    self.try_send_context_update(last_acked_revision).await
-                };
-                match pending {
-                    Some(pending) => {
-                        if let Some(digests) = pending.digests {
-                            expected_digests = Some(digests);
-                        }
-                        awaiting_ack = Some(pending);
+                if full_dirty || sender.in_progress() {
+                    // Edits received after export belong to the next snapshot.
+                    if !sender.in_progress() {
                         full_dirty = false;
                         context_dirty = false;
-                        health = ReplicationHealth::Resynchronizing;
                     }
-                    None => retry_at = Some(Instant::now() + SEND_BACKOFF),
+                    match self.send_snapshot(&mut sender).await {
+                        WaveResult::Complete(digests) => {
+                            expected_digests = Some(digests);
+                            awaiting_ack = Some(PendingAck {
+                                generation: self.generation,
+                                revision: digests.revision,
+                                kind: TransferKind::FullSnapshot,
+                                deadline: ack_deadline(),
+                            });
+                            health = ReplicationHealth::Resynchronizing;
+                        }
+                        WaveResult::Pending => {
+                            retry_at = Some(Instant::now() + SEND_BACKOFF);
+                        }
+                        WaveResult::Refused => {
+                            full_dirty = true;
+                            retry_at = Some(Instant::now() + SEND_BACKOFF);
+                        }
+                    }
+                } else {
+                    match self.try_send_context_update(last_acked_revision).await {
+                        ContextStep::Queued(pending) => {
+                            awaiting_ack = Some(pending);
+                            context_dirty = false;
+                            health = ReplicationHealth::Resynchronizing;
+                        }
+                        ContextStep::NeedsSnapshot => {
+                            full_dirty = true;
+                            retry_at = Some(Instant::now());
+                        }
+                        ContextStep::Refused => retry_at = Some(Instant::now() + SEND_BACKOFF),
+                    }
                 }
             }
 
@@ -708,7 +742,7 @@ impl Runnable for CentralReplication {
                     awaiting_ack: awaiting_ack.is_some(),
                     generation: self.generation,
                     link_up,
-                    durable_dirty: full_dirty,
+                    durable_dirty: full_dirty || sender.in_progress(),
                     context_dirty,
                     health,
                     expected_digests,
@@ -753,8 +787,13 @@ impl Runnable for CentralReplication {
             {
                 Either4::First(up) => {
                     link_up = up;
+                    #[cfg(feature = "custom-effects")]
+                    if up {
+                        crate::custom_effects::offer();
+                    }
                     failed_attempts = 0;
                     awaiting_ack = None;
+                    sender.cancel(&REPLICA_SLOT);
                     // Replicate directly on reconnect. Probing first observes the
                     // peripheral's necessarily stale pre-sync digest and feeds a
                     // full-resync loop that can starve the hardware watchdog.

@@ -78,6 +78,14 @@ const TAG_TRANSPORT_STATUS: u8 = 21;
 /// app mode. Additive like the other side-band tags.
 const TAG_DEBUG_TRACE: u8 = 22;
 const TAG_DEBUG_PANIC_LOC: u8 = 23;
+/// Effect-program sync (crate::custom_effects): the central offers what it
+/// has loaded, the peripheral pulls chunks it lacks. Additive side-band tags.
+const TAG_PROGRAM_OFFER: u8 = 24;
+const TAG_PROGRAM_REQUEST: u8 = 25;
+const TAG_PROGRAM_CHUNK: u8 = 26;
+/// A missing gate must invalidate the transaction. A v11 receiver unfamiliar
+/// with this tag skips the cell, then rejects the incomplete rule count.
+const TAG_CONDITIONAL_SCENE_CELL_WITH_EXT: u8 = 27;
 
 const BEGIN_LEN: usize = 26;
 const WAKE_LAYERS_LEN: usize = 15;
@@ -105,6 +113,12 @@ const DEBUG_TRACE_LEN: usize = 26;
 const DEBUG_PANIC_LOC_LEN: usize = 26;
 const FRAME_CHUNK_CELLS: usize = 4;
 const FRAME_CHUNK_LEN: usize = 25;
+const PROGRAM_OFFER_LEN: usize = 8;
+const PROGRAM_REQUEST_LEN: usize = 8;
+/// Program bytes one chunk carries: what is left after its 9-byte header.
+pub const PROGRAM_CHUNK_BYTES: usize = 17;
+const PROGRAM_CHUNK_LEN: usize = 9 + PROGRAM_CHUNK_BYTES;
+const _: () = assert!(PROGRAM_CHUNK_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(CELL_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(EXTENSION_LEN <= SPLIT_APP_MSG_MAX);
 const _: () = assert!(EXTENSION_OVERLAY_LEN <= SPLIT_APP_MSG_MAX);
@@ -219,6 +233,7 @@ pub enum Message {
     ConditionalSceneCell {
         generation: u8,
         revision: u32,
+        extended: bool,
         cell: RuntimeConditionalSceneCell,
     },
     /// Amends the most recently staged conditional-scene cell with its
@@ -266,6 +281,23 @@ pub enum Message {
     FrameChunkRequest {
         request_id: u8,
         offset: u16,
+    },
+    /// Central to peripheral: the loaded effect program's length and CRC-32.
+    ProgramOffer {
+        len: u16,
+        crc: u32,
+    },
+    /// Peripheral to central: send program `crc` from `offset`.
+    ProgramRequest {
+        crc: u32,
+        offset: u16,
+    },
+    /// Central to peripheral: `len` bytes of program `crc` from `offset`.
+    ProgramChunk {
+        crc: u32,
+        offset: u16,
+        len: u8,
+        bytes: [u8; PROGRAM_CHUNK_BYTES],
     },
     FrameChunk {
         request_id: u8,
@@ -685,9 +717,14 @@ impl Message {
             Message::ConditionalSceneCell {
                 generation,
                 revision,
+                extended,
                 cell,
             } => {
-                out[1] = TAG_CONDITIONAL_SCENE_CELL;
+                out[1] = if extended {
+                    TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
+                } else {
+                    TAG_CONDITIONAL_SCENE_CELL
+                };
                 out[2] = generation;
                 put_u32(&mut out, 3, revision);
                 let (kind, color, period_ms, phase_ms, auxiliary) = match cell.effect {
@@ -868,6 +905,31 @@ impl Message {
                 out[2] = request_id;
                 put_u16(&mut out, 3, offset);
                 FRAME_CHUNK_REQUEST_LEN
+            }
+            Message::ProgramOffer { len, crc } => {
+                out[1] = TAG_PROGRAM_OFFER;
+                put_u16(&mut out, 2, len);
+                put_u32(&mut out, 4, crc);
+                PROGRAM_OFFER_LEN
+            }
+            Message::ProgramRequest { crc, offset } => {
+                out[1] = TAG_PROGRAM_REQUEST;
+                put_u32(&mut out, 2, crc);
+                put_u16(&mut out, 6, offset);
+                PROGRAM_REQUEST_LEN
+            }
+            Message::ProgramChunk {
+                crc,
+                offset,
+                len,
+                bytes,
+            } => {
+                out[1] = TAG_PROGRAM_CHUNK;
+                put_u32(&mut out, 2, crc);
+                put_u16(&mut out, 6, offset);
+                out[8] = len;
+                out[9..PROGRAM_CHUNK_LEN].copy_from_slice(&bytes);
+                PROGRAM_CHUNK_LEN
             }
             Message::FrameChunk {
                 request_id,
@@ -1123,7 +1185,9 @@ impl Message {
                     cell_count: bytes[7],
                 })
             }
-            TAG_CONDITIONAL_SCENE_CELL if bytes.len() == CONDITIONAL_SCENE_CELL_LEN => {
+            TAG_CONDITIONAL_SCENE_CELL | TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
+                if bytes.len() == CONDITIONAL_SCENE_CELL_LEN =>
+            {
                 let slot = (bytes[7] & 0x7f) as usize;
                 if !(LEDS_PER_HALF..TOTAL_LEDS).contains(&slot) {
                     return Err(DecodeError::Value);
@@ -1175,6 +1239,7 @@ impl Message {
                     _ => return Err(DecodeError::Value),
                 };
                 Ok(Message::ConditionalSceneCell {
+                    extended: tag == TAG_CONDITIONAL_SCENE_CELL_WITH_EXT,
                     generation: bytes[2],
                     revision: get_u32(bytes, 3),
                     cell: RuntimeConditionalSceneCell {
@@ -1309,6 +1374,30 @@ impl Message {
                     effective_output_enabled: bytes[22] & 4 != 0,
                 })
             }
+            TAG_PROGRAM_OFFER if bytes.len() == PROGRAM_OFFER_LEN => Ok(Message::ProgramOffer {
+                len: get_u16(bytes, 2),
+                crc: get_u32(bytes, 4),
+            }),
+            TAG_PROGRAM_REQUEST if bytes.len() == PROGRAM_REQUEST_LEN => {
+                Ok(Message::ProgramRequest {
+                    crc: get_u32(bytes, 2),
+                    offset: get_u16(bytes, 6),
+                })
+            }
+            TAG_PROGRAM_CHUNK if bytes.len() == PROGRAM_CHUNK_LEN => {
+                let len = bytes[8];
+                if len as usize > PROGRAM_CHUNK_BYTES {
+                    return Err(DecodeError::Value);
+                }
+                let mut chunk = [0u8; PROGRAM_CHUNK_BYTES];
+                chunk.copy_from_slice(&bytes[9..PROGRAM_CHUNK_LEN]);
+                Ok(Message::ProgramChunk {
+                    crc: get_u32(bytes, 2),
+                    offset: get_u16(bytes, 6),
+                    len,
+                    bytes: chunk,
+                })
+            }
             TAG_FRAME_CHUNK_REQUEST if bytes.len() == FRAME_CHUNK_REQUEST_LEN => {
                 Ok(Message::FrameChunkRequest {
                     request_id: bytes[2],
@@ -1365,6 +1454,7 @@ impl Message {
             | TAG_EXTENSION_OVERLAY
             | TAG_CONDITIONAL_SCENE_BEGIN
             | TAG_CONDITIONAL_SCENE_CELL
+            | TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
             | TAG_CONDITIONAL_SCENE_EXT
             | TAG_EFFECT_HIT
             | TAG_CONTEXT_UPDATE
@@ -1756,15 +1846,17 @@ fn walk_snapshot(
         .iter()
         .filter(|cell| cell.slot.index() >= LEDS_PER_HALF)
     {
+        let conditions = cell.conditions;
+        let extended = conditions.connection.is_some() || conditions.effects.is_some();
         if !sink(Message::ConditionalSceneCell {
             generation,
             revision: snapshot.revision,
+            extended,
             cell,
         }) {
             return false;
         }
-        let conditions = cell.conditions;
-        if (conditions.connection.is_some() || conditions.effects.is_some())
+        if extended
             && !sink(Message::ConditionalSceneExt {
                 generation,
                 revision: snapshot.revision,
@@ -1783,45 +1875,140 @@ fn walk_snapshot(
     })
 }
 
-/// Queue one complete snapshot. The staged peripheral state remains invisible
-/// unless every packet lands and the final commit is applied.
+/// How long to wait for the acknowledgement of a transfer whose last packet
+/// has `queued` packets in the split queue, itself included.
 ///
-/// The whole transaction is reserved before a single packet is enqueued. A
-/// partial fill used to be worse than useless: aborting at the tail left the
-/// queue exactly full, so the very next attempt aborted immediately as well,
-/// and the central's retry refilled the queue faster than the peripheral could
-/// drain it. That fixed point never released, and because no `Commit` ever
-/// reached the peripheral its replicated lighting context froze for good.
-/// Refusing early instead lets the residue drain monotonically while the
-/// central backs off.
-pub fn try_queue_snapshot(
-    generation: u8,
+/// BLE carries as little as one packet per 7.5 ms connection event, and the
+/// peripheral may skip every other event. A fixed wait shorter than the queue
+/// takes to drain rejects the acknowledgements of snapshots that did arrive,
+/// and resends them until replication falls back to its idle cadence.
+pub const fn ack_wait_ms(queued: usize) -> u64 {
+    const ROUND_TRIP_MS: u64 = 500;
+    const PACKET_MS: u64 = 15;
+    ROUND_TRIP_MS + PACKET_MS * queued as u64
+}
+
+/// How many packets one snapshot transaction takes, or `None` when the
+/// peripheral could not stage it at all.
+pub fn snapshot_packets(
     snapshot: &StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
     batteries: BatteryPair,
-) -> bool {
+) -> Option<usize> {
     let counts = snapshot_counts(snapshot);
     if counts.overlay_cells > LEDS_PER_HALF
         || counts.scene_cells > SCENE_CAPACITY
         || counts.conditional_scene_cells > RULE_CAPACITY
     {
-        return false;
+        return None;
     }
     let mut packets = 0usize;
-    walk_snapshot(generation, snapshot, batteries, &counts, |_| {
+    walk_snapshot(0, snapshot, batteries, &counts, |_| {
         packets += 1;
         true
     });
-    if rmk::split_app::SPLIT_APP_TX.free_capacity() < packets {
-        return false;
-    }
-    // The reservation above already guarantees room, and this walk yields to
-    // nothing that could take a slot away. Honouring a refusal anyway keeps
-    // the abort behaviour if that ever stops being true.
+    Some(packets)
+}
+
+/// Hand packets `from..` of one snapshot transaction to `send`, at most
+/// `room` of them, and return the index of the first packet not sent: the
+/// transaction's length once the commit has gone.
+///
+/// A transaction is sent in waves rather than all at once. Its length grows
+/// with the right half's lit keys and rules (up to `SCENE_CAPACITY` scene
+/// cells and twice `RULE_CAPACITY` rule packets), which can be far more than
+/// the split queue holds; reserving the whole transaction up front meant one
+/// that did not fit was refused forever, and the peripheral kept its old
+/// lights. The packets are the same and in the same order, so the
+/// peripheral's staging (which shows nothing until the commit, ignores other
+/// traffic and has no deadline) is unchanged. Each wave continues where the
+/// last stopped; a refusal by `send` ends a wave, never the transaction, so a
+/// full queue cannot leave a partial fill to be retried from the start.
+pub fn snapshot_wave(
+    generation: u8,
+    snapshot: &StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
+    batteries: BatteryPair,
+    from: usize,
+    room: usize,
+    mut send: impl FnMut(Message) -> bool,
+) -> usize {
+    let counts = snapshot_counts(snapshot);
+    let mut next = 0usize;
     walk_snapshot(generation, snapshot, batteries, &counts, |message| {
-        rmk::split_app::SPLIT_APP_TX
-            .try_send(message.encode())
-            .is_ok()
-    })
+        if next < from {
+            next += 1;
+            return true;
+        }
+        if next - from >= room || !send(message) {
+            return false;
+        }
+        next += 1;
+        true
+    });
+    next
+}
+
+type ReplicaSlot =
+    rmk::lighting::StandardReplicaSlot<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>;
+
+/// The central owns the export slot until Commit is queued. Keeping that
+/// export stable lets live edits coalesce into the next transaction without
+/// restarting the current one or allocating a second snapshot.
+#[derive(Default)]
+pub struct SnapshotSender {
+    next: usize,
+    total: usize,
+}
+
+pub enum WaveResult {
+    Pending,
+    Complete(ReplicaDigests),
+    Refused,
+}
+
+impl SnapshotSender {
+    pub fn in_progress(&self) -> bool {
+        self.next != 0
+    }
+
+    #[inline(never)]
+    pub fn cancel(&mut self, slot: &ReplicaSlot) {
+        if self.in_progress() {
+            let _ = slot.take();
+            self.next = 0;
+        }
+    }
+
+    // The large replica must stay out of the async replication future.
+    #[inline(never)]
+    pub fn enqueue(
+        &mut self,
+        slot: &ReplicaSlot,
+        generation: u8,
+        batteries: BatteryPair,
+        room: usize,
+        send: impl FnMut(Message) -> bool,
+    ) -> WaveResult {
+        let Ok(snapshot) = slot.take() else {
+            self.next = 0;
+            return WaveResult::Refused;
+        };
+        if !self.in_progress() {
+            let Some(total) = snapshot_packets(&snapshot, batteries) else {
+                return WaveResult::Refused;
+            };
+            self.total = total;
+        }
+        self.next = snapshot_wave(generation, &snapshot, batteries, self.next, room, send);
+        if self.next == self.total {
+            self.next = 0;
+            return WaveResult::Complete(replica_digests(&snapshot));
+        }
+        if !self.in_progress() || slot.put(snapshot).is_err() {
+            self.next = 0;
+            return WaveResult::Refused;
+        }
+        WaveResult::Pending
+    }
 }
 
 struct Stage {
@@ -1830,6 +2017,8 @@ struct Stage {
     expected_overlay_cells: usize,
     expected_scene_cells: usize,
     expected_conditional_scene_cells: Option<usize>,
+    awaiting_extension: bool,
+    started_ms: u64,
     wake_layers_received: bool,
     context_received: bool,
     extension_received: bool,
@@ -1876,6 +2065,7 @@ impl SnapshotStage {
     pub fn apply(
         &mut self,
         message: Message,
+        now_ms: u64,
     ) -> Option<(
         u8,
         StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
@@ -1914,6 +2104,8 @@ impl SnapshotStage {
                     expected_overlay_cells: cell_count as usize,
                     expected_scene_cells: scene_count as usize,
                     expected_conditional_scene_cells: None,
+                    awaiting_extension: false,
+                    started_ms: now_ms,
                     wake_layers_received: false,
                     context_received: false,
                     extension_received: false,
@@ -2040,6 +2232,7 @@ impl SnapshotStage {
                 let stage = self.stage.as_mut()?;
                 if stage.generation != generation
                     || stage.snapshot.revision != revision
+                    || stage.expected_conditional_scene_cells.is_some()
                     || cell_count as usize > RULE_CAPACITY
                 {
                     stage_abort(7);
@@ -2053,10 +2246,12 @@ impl SnapshotStage {
             Message::ConditionalSceneCell {
                 generation,
                 revision,
+                extended,
                 cell,
             } => {
                 let stage = self.stage.as_mut()?;
-                if stage.generation != generation
+                if stage.awaiting_extension
+                    || stage.generation != generation
                     || stage.snapshot.revision != revision
                     || stage
                         .expected_conditional_scene_cells
@@ -2071,6 +2266,8 @@ impl SnapshotStage {
                 {
                     stage_abort(8);
                     self.stage = None;
+                } else {
+                    stage.awaiting_extension = extended;
                 }
                 None
             }
@@ -2082,6 +2279,7 @@ impl SnapshotStage {
             } => {
                 let stage = self.stage.as_mut()?;
                 let amended = stage.generation == generation
+                    && (connection.is_some() || effects.is_some())
                     && stage.snapshot.revision == revision
                     && stage
                         .snapshot
@@ -2094,6 +2292,8 @@ impl SnapshotStage {
                 if !amended {
                     stage_abort(9);
                     self.stage = None;
+                } else {
+                    stage.awaiting_extension = false;
                 }
                 None
             }
@@ -2114,16 +2314,19 @@ impl SnapshotStage {
                         && stage.expected_scene_cells == scene_count as usize
                         && stage.snapshot.overlay.as_slice().len() == stage.expected_overlay_cells
                         && stage.snapshot.scenes.len() == stage.expected_scene_cells
-                        && stage
-                            .expected_conditional_scene_cells
-                            .is_none_or(|expected| {
-                                stage.snapshot.runtime_conditional_scenes.len() == expected
-                            })
+                        && !stage.awaiting_extension
+                        && stage.expected_conditional_scene_cells
+                            == Some(stage.snapshot.runtime_conditional_scenes.len())
                 });
                 if valid {
-                    self.stage
-                        .take()
-                        .map(|stage| (stage.generation, stage.snapshot, stage.batteries))
+                    let mut stage = self.stage.take()?;
+                    // Begin sampled the central clock. ApplyReplica anchors it
+                    // at commit, potentially seconds later on a large transfer.
+                    stage.snapshot.sample_time_ms = stage
+                        .snapshot
+                        .sample_time_ms
+                        .saturating_add(now_ms.saturating_sub(stage.started_ms));
+                    Some((stage.generation, stage.snapshot, stage.batteries))
                 } else {
                     stage_abort(12);
                     self.stage = None;
@@ -2138,6 +2341,9 @@ impl SnapshotStage {
             | Message::StatusReport { .. }
             | Message::FrameChunkRequest { .. }
             | Message::FrameChunk { .. }
+            | Message::ProgramOffer { .. }
+            | Message::ProgramRequest { .. }
+            | Message::ProgramChunk { .. }
             | Message::TransportStatus { .. }
             | Message::DebugTrace { .. }
             | Message::DebugPanicLoc { .. }

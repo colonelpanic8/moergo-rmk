@@ -82,6 +82,31 @@ interval. Set the timeout to zero to use only the slow interval. These are
 firmware settings: changing them requires a rebuild and flash, and does not
 change the connected keyboard's report rate.
 
+## Custom effect programs
+
+Glove80 and Go60 builds enable `custom-effects` by default. Flash the
+matching left and right files from the same release. In RGB Studio, choose
+**Run on keyboard** to upload an ambient effect and select **Custom**.
+Subsequent uploads need no firmware flash.
+
+If one half stays dark, check the lighting output mode. In **Powered only**
+each half checks its own USB power. Plug in both halves or select **Always
+on** for battery operation. Check RGB effect brightness and any layer lights
+covering the effect. `moergo-control lighting replica-status` reports the
+split link, applied revision and each half's output state.
+
+The central accepts programs up to 1,024 bytes over Rynk, saves them in
+user-data slots starting at 128 after two seconds without changes, and
+shares them with the peripheral over the split link. Allow a few seconds
+for the other half to reconnect and fetch a program. Both halves render
+locally from the same animation clock.
+
+Use `moergo-control lighting program FILE` to load compiled bytecode and
+select Custom, `moergo-control lighting program` to inspect its length and
+CRC, or `moergo-control lighting program --clear` to unload it. The bytecode
+format is documented in the `rmk-palettefx` program module. Rynkbench's RGB
+Studio tab compiles effects from [RGB Studio](https://moosylog.github.io/rgb_studio/).
+
 ## Board parity
 
 Shared behavior belongs in `crates/moergo-rmk`. A board crate should contain

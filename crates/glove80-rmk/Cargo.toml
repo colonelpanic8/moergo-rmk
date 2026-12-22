@@ -72,6 +72,12 @@ defmt-rtt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
 static_cell = "2"
 
+[features]
+default = ["custom-effects"]
+## The PaletteFX Custom effect, running effect programs uploaded over Rynk
+## (crates/moergo-rmk/src/custom_effects.rs). Costs flash and about 4 KB of RAM.
+custom-effects = ["rmk-palettefx/program"]
+
 [build-dependencies]
 xz2 = "0.1.7"
 json = "0.12"

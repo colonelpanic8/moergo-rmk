@@ -66,6 +66,13 @@ defmt = "1"
 defmt-rtt = "1"
 static_cell = "2"
 
+
+[features]
+default = ["custom-effects"]
+## The PaletteFX Custom effect, running effect programs uploaded over Rynk
+## (crates/moergo-rmk/src/custom_effects.rs). Costs flash and about 4 KB of RAM.
+custom-effects = ["rmk-palettefx/program"]
+
 [[bin]]
 name = "go60_lh"
 path = "src/central.rs"

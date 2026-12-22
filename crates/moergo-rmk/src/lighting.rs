@@ -589,6 +589,10 @@ pub fn engine(preferences: Preferences) -> Engine {
         &HIT_QUEUE,
         config,
     );
+    #[cfg(feature = "custom-effects")]
+    {
+        palettefx = palettefx.with_program_slot(&crate::custom_effects::PROGRAM_SLOT);
+    }
     lighting_preferences::restore_params(
         &mut palettefx,
         config.initial_effect,
@@ -1145,6 +1149,21 @@ impl PeripheralReplication {
                     .try_send(DiagnosticRequest::FrameChunk { request_id, offset });
                 return;
             }
+            #[cfg(feature = "custom-effects")]
+            crate::split_lighting::Message::ProgramOffer { len, crc } => {
+                crate::custom_effects::offered(len, crc);
+                return;
+            }
+            #[cfg(feature = "custom-effects")]
+            crate::split_lighting::Message::ProgramChunk {
+                crc,
+                offset,
+                len,
+                bytes,
+            } => {
+                crate::custom_effects::received(crc, offset, len, &bytes);
+                return;
+            }
             _ => {}
         }
         if let crate::split_lighting::Message::ContextUpdate {
@@ -1169,7 +1188,9 @@ impl PeripheralReplication {
             }
             return;
         }
-        let Some((generation, mut snapshot, batteries)) = self.stage.apply(message) else {
+        let Some((generation, mut snapshot, batteries)) =
+            self.stage.apply(message, Instant::now().as_millis())
+        else {
             return;
         };
         PeripheralState::merge_ephemeral(&mut snapshot.context);

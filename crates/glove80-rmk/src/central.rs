@@ -17,6 +17,11 @@ pub const BOARD_SRGB_COLOR: bool = true;
 pub const BOARD_KEEP_LED_POWER_WHILE_AWAKE: bool = false;
 pub const BOARD_KEEP_LED_POWER_WHILE_SUSPENDED: bool = false;
 
+#[cfg(feature = "custom-effects")]
+#[allow(dead_code)]
+#[path = "../../moergo-rmk/src/custom_effects.rs"]
+mod custom_effects;
+
 #[path = "../../moergo-rmk/src/central_lighting.rs"]
 mod central_lighting;
 #[allow(dead_code)]
@@ -108,6 +113,13 @@ mod keyboard_central {
     #[register_processor]
     fn remote_frame_bridge() {
         crate::central_lighting::remote_frame_bridge()
+    }
+
+    /// Restore, persist and offer the uploaded effect program.
+    #[cfg(feature = "custom-effects")]
+    #[register_processor]
+    fn program_sync() {
+        crate::custom_effects::ProgramSync
     }
 
     /// Forward the physical right-half bootloader action.
