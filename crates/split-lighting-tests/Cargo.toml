@@ -10,6 +10,9 @@ publish = false
 rmk = { path = "../../dependencies/rmk/rmk", default-features = false, features = ["lighting", "rynk", "split", "std", "storage"] }
 rmk-palettefx = { path = "../../dependencies/rmk-palettefx", features = ["rmk-lighting"] }
 
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+
 # Keep the Embassy patch in sync with rmk/Cargo.toml; patches only apply in the root workspace.
 [patch.crates-io]
 embassy-boot                 = { git = "https://github.com/embassy-rs/embassy", rev = "12b84e3dd8d6b31f045649b84250292c34e024d4" }

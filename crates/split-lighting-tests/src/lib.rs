@@ -328,41 +328,50 @@ fn staging_aborts_on_a_mismatched_generation() {
     let mut stage = SnapshotStage::new();
     assert!(
         stage
-            .apply(Message::Begin {
-                generation: 1,
-                revision: 7,
-                cell_count: 1,
-                scene_count: 0,
-                scene_policy: LayerPolicy::EffectiveOnly,
-                sample_time_ms: 0,
-                mutable: mutable(),
-                output_mode: OutputMode::AlwaysOn,
-            })
-            .is_none()
-    );
-    assert!(
-        stage
-            .apply(Message::Cell {
-                generation: 2,
-                revision: 7,
-                cell: OverlayCell {
-                    slot: LedSlot(40),
-                    effect: BuiltinEffect::Solid {
-                        color: Rgb8::new(1, 2, 3),
-                    },
-                    ttl_ms: NonZeroU32::new(100),
+            .apply(
+                Message::Begin {
+                    generation: 1,
+                    revision: 7,
+                    cell_count: 1,
+                    scene_count: 0,
+                    scene_policy: LayerPolicy::EffectiveOnly,
+                    sample_time_ms: 0,
+                    mutable: mutable(),
+                    output_mode: OutputMode::AlwaysOn,
                 },
-            })
+                0
+            )
             .is_none()
     );
     assert!(
         stage
-            .apply(Message::Commit {
-                generation: 1,
-                revision: 7,
-                cell_count: 1,
-                scene_count: 0,
-            })
+            .apply(
+                Message::Cell {
+                    generation: 2,
+                    revision: 7,
+                    cell: OverlayCell {
+                        slot: LedSlot(40),
+                        effect: BuiltinEffect::Solid {
+                            color: Rgb8::new(1, 2, 3),
+                        },
+                        ttl_ms: NonZeroU32::new(100),
+                    },
+                },
+                0
+            )
+            .is_none()
+    );
+    assert!(
+        stage
+            .apply(
+                Message::Commit {
+                    generation: 1,
+                    revision: 7,
+                    cell_count: 1,
+                    scene_count: 0,
+                },
+                0
+            )
             .is_none()
     );
 }
@@ -685,10 +694,10 @@ fn deliver_in_waves(
             // Unrelated traffic between waves is ignored by the stage.
             assert!(
                 stage
-                    .apply(Message::EffectHit { slot: LedSlot(41) })
+                    .apply(Message::EffectHit { slot: LedSlot(41) }, 0)
                     .is_none()
             );
-            if let Some((_, snapshot, _)) = stage.apply(Message::decode(data).unwrap()) {
+            if let Some((_, snapshot, _)) = stage.apply(Message::decode(data).unwrap(), 0) {
                 committed = Some(snapshot);
             }
         }
@@ -763,7 +772,7 @@ fn a_new_generation_mid_stream_replaces_the_stale_stage() {
         true
     });
     for message in first {
-        assert!(stage.apply(message).is_none());
+        assert!(stage.apply(message, 0).is_none());
     }
     let mut committed = None;
     split_lighting::snapshot_wave(
@@ -773,7 +782,7 @@ fn a_new_generation_mid_stream_replaces_the_stale_stage() {
         0,
         usize::MAX,
         |message| {
-            if let Some(done) = stage.apply(message) {
+            if let Some(done) = stage.apply(message, 0) {
                 committed = Some(done);
             }
             true
@@ -818,4 +827,154 @@ fn the_ack_wait_outlasts_a_full_queue_on_a_slow_ble_link() {
     let queue = rmk::split_app::SPLIT_APP_TX.capacity();
     // One packet every other 7.5 ms connection event.
     assert!(split_lighting::ack_wait_ms(queue) > queue as u64 * 15);
+}
+
+#[test]
+fn missing_rule_gate_or_header_never_commits_an_unconditional_light() {
+    let mut snapshot = right_half_lit();
+    snapshot.scenes.clear();
+    snapshot.runtime_conditional_scenes.clear();
+    for slot in [40, 41] {
+        snapshot
+            .runtime_conditional_scenes
+            .push(RuntimeConditionalSceneCell {
+                conditions: ConditionSet {
+                    effects: Some(rmk::lighting::EffectsCondition {
+                        enabled: slot == 40,
+                    }),
+                    ..ConditionSet::default()
+                },
+                slot: LedSlot(slot),
+                effect: solid(slot, 53, None).effect,
+            })
+            .unwrap();
+    }
+    let mut packets = Vec::new();
+    split_lighting::snapshot_wave(
+        2,
+        &snapshot,
+        BatteryPair::UNAVAILABLE,
+        0,
+        usize::MAX,
+        |msg| {
+            packets.push(Message::decode(msg.encode()).unwrap());
+            true
+        },
+    );
+    for lost in 0..packets.len() {
+        let mut stage = SnapshotStage::new();
+        for (index, &message) in packets.iter().enumerate() {
+            if index != lost {
+                assert!(
+                    stage.apply(message, 0).is_none(),
+                    "committed without {:?}",
+                    packets[lost]
+                );
+            }
+        }
+        let mut applied = None;
+        for &message in &packets {
+            applied = stage.apply(message, 0);
+        }
+        assert_eq!(tables(&applied.unwrap().1), tables(&snapshot));
+    }
+    snapshot.runtime_conditional_scenes.clear();
+    let mut stage = SnapshotStage::new();
+    split_lighting::snapshot_wave(
+        4,
+        &snapshot,
+        BatteryPair::UNAVAILABLE,
+        0,
+        usize::MAX,
+        |message| {
+            if !matches!(message, Message::ConditionalSceneBegin { .. }) {
+                assert!(stage.apply(message, 0).is_none());
+            }
+            true
+        },
+    );
+}
+
+#[test]
+fn peripheral_clock_advances_while_snapshot_is_in_flight() {
+    let snapshot = right_half_lit();
+    let mut stage = SnapshotStage::new();
+    let mut now = 50_000;
+    let mut committed = None;
+    split_lighting::snapshot_wave(
+        1,
+        &snapshot,
+        BatteryPair::UNAVAILABLE,
+        0,
+        usize::MAX,
+        |packet| {
+            committed = stage.apply(Message::decode(packet.encode()).unwrap(), now);
+            now += 15;
+            true
+        },
+    );
+    let (_, received, _) = committed.unwrap();
+    assert_eq!(received.sample_time_ms, snapshot.sample_time_ms + 206 * 15);
+}
+
+#[test]
+fn edits_between_waves_wait_for_the_next_export_and_reconnect_frees_the_slot() {
+    use split_lighting::{SnapshotSender, WaveResult};
+
+    let mut sender = SnapshotSender::default();
+    let mut live = right_half_lit();
+    let initial = live;
+    let slot = rmk::lighting::StandardReplicaSlot::new();
+    let mut stage = SnapshotStage::new();
+    slot.put(initial).unwrap();
+    for generation in [1, 2] {
+        let exported = live;
+        let mut applied = None;
+        let mut packets = 0;
+        loop {
+            let result = sender.enqueue(&slot, generation, BatteryPair::UNAVAILABLE, 16, |msg| {
+                packets += 1;
+                applied = stage.apply(Message::decode(msg.encode()).unwrap(), packets * 15);
+                true
+            });
+            match result {
+                WaveResult::Complete(digests) => {
+                    assert_eq!(digests, split_lighting::replica_digests(&exported));
+                    assert_eq!(tables(&applied.unwrap().1), tables(&exported));
+                    break;
+                }
+                WaveResult::Pending => {
+                    assert!(packets < 207 && sender.in_progress());
+                    assert!(applied.is_none());
+                    if generation == 1 {
+                        live.revision += 1;
+                        live.scenes
+                            .set(SceneTableCell {
+                                layer: 0,
+                                slot: LedSlot(47),
+                                effect: solid(47, live.revision as u8, None).effect,
+                            })
+                            .unwrap();
+                        assert!(slot.put(live).is_err());
+                    }
+                }
+                WaveResult::Refused => panic!("the exported transaction must remain available"),
+            }
+        }
+        assert!(!sender.in_progress());
+        slot.put(live).unwrap();
+    }
+    assert_ne!(tables(&initial), tables(&live));
+    assert!(matches!(
+        sender.enqueue(&slot, 3, BatteryPair::UNAVAILABLE, 4, |_| true),
+        WaveResult::Pending
+    ));
+    sender.cancel(&slot);
+    assert!(!sender.in_progress());
+    slot.put(live).unwrap();
+    assert!(matches!(
+        sender.enqueue(&slot, 4, BatteryPair::UNAVAILABLE, 0, |_| false),
+        WaveResult::Refused
+    ));
+    slot.put(initial).unwrap();
 }

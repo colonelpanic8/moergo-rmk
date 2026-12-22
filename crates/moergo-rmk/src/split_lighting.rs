@@ -83,6 +83,9 @@ const TAG_DEBUG_PANIC_LOC: u8 = 23;
 const TAG_PROGRAM_OFFER: u8 = 24;
 const TAG_PROGRAM_REQUEST: u8 = 25;
 const TAG_PROGRAM_CHUNK: u8 = 26;
+/// A missing gate must invalidate the transaction. A v11 receiver unfamiliar
+/// with this tag skips the cell, then rejects the incomplete rule count.
+const TAG_CONDITIONAL_SCENE_CELL_WITH_EXT: u8 = 27;
 
 const BEGIN_LEN: usize = 26;
 const WAKE_LAYERS_LEN: usize = 15;
@@ -230,6 +233,7 @@ pub enum Message {
     ConditionalSceneCell {
         generation: u8,
         revision: u32,
+        extended: bool,
         cell: RuntimeConditionalSceneCell,
     },
     /// Amends the most recently staged conditional-scene cell with its
@@ -713,9 +717,14 @@ impl Message {
             Message::ConditionalSceneCell {
                 generation,
                 revision,
+                extended,
                 cell,
             } => {
-                out[1] = TAG_CONDITIONAL_SCENE_CELL;
+                out[1] = if extended {
+                    TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
+                } else {
+                    TAG_CONDITIONAL_SCENE_CELL
+                };
                 out[2] = generation;
                 put_u32(&mut out, 3, revision);
                 let (kind, color, period_ms, phase_ms, auxiliary) = match cell.effect {
@@ -1176,7 +1185,9 @@ impl Message {
                     cell_count: bytes[7],
                 })
             }
-            TAG_CONDITIONAL_SCENE_CELL if bytes.len() == CONDITIONAL_SCENE_CELL_LEN => {
+            TAG_CONDITIONAL_SCENE_CELL | TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
+                if bytes.len() == CONDITIONAL_SCENE_CELL_LEN =>
+            {
                 let slot = (bytes[7] & 0x7f) as usize;
                 if !(LEDS_PER_HALF..TOTAL_LEDS).contains(&slot) {
                     return Err(DecodeError::Value);
@@ -1228,6 +1239,7 @@ impl Message {
                     _ => return Err(DecodeError::Value),
                 };
                 Ok(Message::ConditionalSceneCell {
+                    extended: tag == TAG_CONDITIONAL_SCENE_CELL_WITH_EXT,
                     generation: bytes[2],
                     revision: get_u32(bytes, 3),
                     cell: RuntimeConditionalSceneCell {
@@ -1442,6 +1454,7 @@ impl Message {
             | TAG_EXTENSION_OVERLAY
             | TAG_CONDITIONAL_SCENE_BEGIN
             | TAG_CONDITIONAL_SCENE_CELL
+            | TAG_CONDITIONAL_SCENE_CELL_WITH_EXT
             | TAG_CONDITIONAL_SCENE_EXT
             | TAG_EFFECT_HIT
             | TAG_CONTEXT_UPDATE
@@ -1833,15 +1846,17 @@ fn walk_snapshot(
         .iter()
         .filter(|cell| cell.slot.index() >= LEDS_PER_HALF)
     {
+        let conditions = cell.conditions;
+        let extended = conditions.connection.is_some() || conditions.effects.is_some();
         if !sink(Message::ConditionalSceneCell {
             generation,
             revision: snapshot.revision,
+            extended,
             cell,
         }) {
             return false;
         }
-        let conditions = cell.conditions;
-        if (conditions.connection.is_some() || conditions.effects.is_some())
+        if extended
             && !sink(Message::ConditionalSceneExt {
                 generation,
                 revision: snapshot.revision,
@@ -1932,12 +1947,78 @@ pub fn snapshot_wave(
     next
 }
 
+type ReplicaSlot =
+    rmk::lighting::StandardReplicaSlot<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>;
+
+/// The central owns the export slot until Commit is queued. Keeping that
+/// export stable lets live edits coalesce into the next transaction without
+/// restarting the current one or allocating a second snapshot.
+#[derive(Default)]
+pub struct SnapshotSender {
+    next: usize,
+    total: usize,
+}
+
+pub enum WaveResult {
+    Pending,
+    Complete(ReplicaDigests),
+    Refused,
+}
+
+impl SnapshotSender {
+    pub fn in_progress(&self) -> bool {
+        self.next != 0
+    }
+
+    #[inline(never)]
+    pub fn cancel(&mut self, slot: &ReplicaSlot) {
+        if self.in_progress() {
+            let _ = slot.take();
+            self.next = 0;
+        }
+    }
+
+    // The large replica must stay out of the async replication future.
+    #[inline(never)]
+    pub fn enqueue(
+        &mut self,
+        slot: &ReplicaSlot,
+        generation: u8,
+        batteries: BatteryPair,
+        room: usize,
+        send: impl FnMut(Message) -> bool,
+    ) -> WaveResult {
+        let Ok(snapshot) = slot.take() else {
+            self.next = 0;
+            return WaveResult::Refused;
+        };
+        if !self.in_progress() {
+            let Some(total) = snapshot_packets(&snapshot, batteries) else {
+                return WaveResult::Refused;
+            };
+            self.total = total;
+        }
+        self.next = snapshot_wave(generation, &snapshot, batteries, self.next, room, send);
+        if self.next == self.total {
+            self.next = 0;
+            return WaveResult::Complete(replica_digests(&snapshot));
+        }
+        if !self.in_progress() || slot.put(snapshot).is_err() {
+            self.next = 0;
+            return WaveResult::Refused;
+        }
+        WaveResult::Pending
+    }
+}
+
 struct Stage {
     generation: u8,
     snapshot: StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
     expected_overlay_cells: usize,
     expected_scene_cells: usize,
     expected_conditional_scene_cells: Option<usize>,
+    awaiting_extension: bool,
+    started_ms: u64,
     wake_layers_received: bool,
     context_received: bool,
     extension_received: bool,
@@ -1984,6 +2065,7 @@ impl SnapshotStage {
     pub fn apply(
         &mut self,
         message: Message,
+        now_ms: u64,
     ) -> Option<(
         u8,
         StandardReplicaState<OVERLAY_CAPACITY, SCENE_CAPACITY, RULE_CAPACITY>,
@@ -2022,6 +2104,8 @@ impl SnapshotStage {
                     expected_overlay_cells: cell_count as usize,
                     expected_scene_cells: scene_count as usize,
                     expected_conditional_scene_cells: None,
+                    awaiting_extension: false,
+                    started_ms: now_ms,
                     wake_layers_received: false,
                     context_received: false,
                     extension_received: false,
@@ -2148,6 +2232,7 @@ impl SnapshotStage {
                 let stage = self.stage.as_mut()?;
                 if stage.generation != generation
                     || stage.snapshot.revision != revision
+                    || stage.expected_conditional_scene_cells.is_some()
                     || cell_count as usize > RULE_CAPACITY
                 {
                     stage_abort(7);
@@ -2161,10 +2246,12 @@ impl SnapshotStage {
             Message::ConditionalSceneCell {
                 generation,
                 revision,
+                extended,
                 cell,
             } => {
                 let stage = self.stage.as_mut()?;
-                if stage.generation != generation
+                if stage.awaiting_extension
+                    || stage.generation != generation
                     || stage.snapshot.revision != revision
                     || stage
                         .expected_conditional_scene_cells
@@ -2179,6 +2266,8 @@ impl SnapshotStage {
                 {
                     stage_abort(8);
                     self.stage = None;
+                } else {
+                    stage.awaiting_extension = extended;
                 }
                 None
             }
@@ -2190,6 +2279,7 @@ impl SnapshotStage {
             } => {
                 let stage = self.stage.as_mut()?;
                 let amended = stage.generation == generation
+                    && (connection.is_some() || effects.is_some())
                     && stage.snapshot.revision == revision
                     && stage
                         .snapshot
@@ -2202,6 +2292,8 @@ impl SnapshotStage {
                 if !amended {
                     stage_abort(9);
                     self.stage = None;
+                } else {
+                    stage.awaiting_extension = false;
                 }
                 None
             }
@@ -2222,16 +2314,19 @@ impl SnapshotStage {
                         && stage.expected_scene_cells == scene_count as usize
                         && stage.snapshot.overlay.as_slice().len() == stage.expected_overlay_cells
                         && stage.snapshot.scenes.len() == stage.expected_scene_cells
-                        && stage
-                            .expected_conditional_scene_cells
-                            .is_none_or(|expected| {
-                                stage.snapshot.runtime_conditional_scenes.len() == expected
-                            })
+                        && !stage.awaiting_extension
+                        && stage.expected_conditional_scene_cells
+                            == Some(stage.snapshot.runtime_conditional_scenes.len())
                 });
                 if valid {
-                    self.stage
-                        .take()
-                        .map(|stage| (stage.generation, stage.snapshot, stage.batteries))
+                    let mut stage = self.stage.take()?;
+                    // Begin sampled the central clock. ApplyReplica anchors it
+                    // at commit, potentially seconds later on a large transfer.
+                    stage.snapshot.sample_time_ms = stage
+                        .snapshot
+                        .sample_time_ms
+                        .saturating_add(now_ms.saturating_sub(stage.started_ms));
+                    Some((stage.generation, stage.snapshot, stage.batteries))
                 } else {
                     stage_abort(12);
                     self.stage = None;

@@ -1188,7 +1188,9 @@ impl PeripheralReplication {
             }
             return;
         }
-        let Some((generation, mut snapshot, batteries)) = self.stage.apply(message) else {
+        let Some((generation, mut snapshot, batteries)) =
+            self.stage.apply(message, Instant::now().as_millis())
+        else {
             return;
         };
         PeripheralState::merge_ephemeral(&mut snapshot.context);

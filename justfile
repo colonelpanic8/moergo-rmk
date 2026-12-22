@@ -17,7 +17,10 @@ board-check:
   cd crates/glove80-rmk && cargo check --bins
   cd crates/go60-rmk && cargo check --bins
 
-parity-check: check board-check
+split-lighting-test:
+  cargo test --locked --manifest-path crates/split-lighting-tests/Cargo.toml
+
+parity-check: check split-lighting-test board-check
 
 firmware: dist
 
